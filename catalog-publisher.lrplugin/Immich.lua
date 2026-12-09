@@ -3,14 +3,21 @@
 -- Immich identifies those assets by path, so a re-publish (same path) keeps
 -- the asset and everything attached to it.
 --
+-- Each collection is linked to its album by id: the links are stored in the
+-- catalog (per service), so a renamed collection renames its album instead
+-- of getting a new one, keeping the album's shares, settings and activity.
+-- A collection without a link (or whose album is gone) adopts an existing
+-- album with its name, else gets a new one.
+--
 -- Albums the plug-in creates carry MARKER as their description. Only those
 -- are ever deleted, and only once no assets from outside the mirror remain.
--- An existing album with a collection's name is adopted, never deleted.
+-- An adopted album is never deleted.
 -- Assets from outside the mirror are never removed from any album.
 
 local LrHttp = import 'LrHttp'
 local LrTasks = import 'LrTasks'
 local LrDate = import 'LrDate'
+local LrApplication = import 'LrApplication'
 
 require 'CPUtil'
 require 'CPJson'
@@ -20,18 +27,24 @@ Immich = Immich or {}
 
 local MARKER = 'Synced from Lightroom by Catalog Publisher'
 local ALBUM_SEPARATOR = ' / '
+local MAP_KEY = 'immichAlbums.'  -- + service id: catalog property, JSON { collectionId = albumId }
 local PAGE_SIZE = 1000
 local CHUNK = 500
-local RETRY_SECONDS = 120     -- re-check unresolved photos this often
+local RETRY_SECONDS = 120     -- re-check unresolved photos this often ...
+local MAX_RETRIES = 5         -- ... this many times, then every RETRY_LONG
+local RETRY_LONG = 1800
 local SCAN_SECONDS = 300      -- trigger a library scan at most this often
-local MAX_RETRIES = 5         -- then accept photos Immich doesn't have
+local THUMB_GRACE = 1800      -- an asset without a thumbnail for this long gets one requested
 
 local state = Immich._state or {
 	lastSig = {},      -- serviceId -> signature of the last fully synced state
-	albumSigs = {},    -- serviceId -> { albumName = signature }
+	albumSigs = {},    -- serviceId -> { collectionId = signature }
 	pending = {},      -- serviceId -> { sig, summary, retryAt, attempts }
 	lastScan = {},     -- serviceId -> time of the last library scan request
 	scanDenied = false,
+	thumbSeen = {},    -- assetId -> when it was first seen without a thumbnail
+	thumbAsked = {},   -- assetId -> true once a thumbnail was requested
+	jobsDenied = false,
 	lastError = nil,
 }
 Immich._state = state
@@ -127,16 +140,45 @@ end
 -- Immich asset id by originalPath, for every asset under the folders/ mirror.
 -- The path filter is a case-insensitive substring match on the server, so
 -- results are narrowed to exact prefix matches here.
+-- Also returns the mirror's assets that have no thumbnail yet.
 local function mirrorIndex(cfg)
-	local index = {}
+	local index, noThumb = {}, {}
 	for _, a in ipairs(searchAll(cfg, { originalPath = cfg.foldersPrefix })) do
 		local p = a.originalPath
 		if type(p) == 'string' and type(a.id) == 'string'
 			and p:sub(1, #cfg.foldersPrefix) == cfg.foldersPrefix then
 			index[p] = a.id
+			if not a.thumbhash then noThumb[#noThumb + 1] = a end
 		end
 	end
-	return index
+	return index, noThumb
+end
+
+-- Immich shows "error loading image" for an asset whose thumbnail was never
+-- made (a scan that caught a file half written, a failed job). Ask it to
+-- build the thumbnail for assets that have gone without one for a while,
+-- once per asset. Needs the job.create permission on the API key.
+local function healThumbnails(cfg, assets, now)
+	if state.jobsDenied then return end
+	local ids = {}
+	for _, a in ipairs(assets) do
+		local first = state.thumbSeen[a.id]
+		if not first then
+			state.thumbSeen[a.id] = now
+		elseif now - first >= THUMB_GRACE and not state.thumbAsked[a.id] then
+			ids[#ids + 1] = a.id
+		end
+	end
+	if #ids == 0 then return end
+	local status = request(cfg, 'POST', '/assets/jobs', { assetIds = ids, name = 'regenerate-thumbnail' })
+	if status and status >= 200 and status < 300 then
+		for _, id in ipairs(ids) do state.thumbAsked[id] = true end
+		CPUtil.log(string.format('Immich: asked for thumbnails of %d asset(s) that had none', #ids))
+	elseif status == 403 then
+		state.jobsDenied = true
+		CPUtil.log(string.format('Immich: %d asset(s) have no thumbnail and the API key cannot queue jobs'
+			.. ' (add the job.create permission, or run "Regenerate thumbnails" in Immich)', #ids))
+	end
 end
 
 local function albumAssets(cfg, albumId)
@@ -152,10 +194,12 @@ local function inChunks(ids, fn)
 end
 
 -- photo localIdentifier -> path of its folders/ copy, from this service's
--- published folder collections
+-- published folder collections; second value: the photos among them that
+-- are marked for re-publishing (their copy may not be there yet)
 local function folderCopies(service)
-	local map = {}
+	local map, edited = {}, {}
 	local function visitCollection(coll)
+		CPUtil.breathe(5)
 		LrTasks.pcall(function()
 			local rp = CPUtil.relPathFor(coll)
 			if type(rp) ~= 'string' or rp:sub(1, 8) ~= 'folders/' then return end
@@ -165,8 +209,10 @@ local function folderCopies(service)
 					local photo = pp:getPhoto()
 					if type(rid) == 'string' and rid ~= '' and photo and photo.localIdentifier then
 						map[photo.localIdentifier] = rid
+						if pp:getEditedFlag() then edited[photo.localIdentifier] = true end
 					end
 				end)
+				CPUtil.breathe()
 			end
 		end)
 	end
@@ -178,7 +224,7 @@ local function folderCopies(service)
 		for _, c in ipairs(service:getChildCollections()) do visitCollection(c) end
 		for _, s in ipairs(service:getChildCollectionSets()) do visitSet(s) end
 	end)
-	return map
+	return map, edited
 end
 
 -- Ask Immich to rescan the external library holding the mirror. Needs an
@@ -208,39 +254,113 @@ local function requestScan(cfg, sid)
 	end
 end
 
--- Desired albums: { [albumName] = sorted list of Immich paths }
+-- The collection -> album links of a service, from the catalog:
+-- { [collectionLocalId as string] = albumId }. Empty when none are stored.
+function Immich.albumMap(service)
+	local catalog = LrApplication.activeCatalog()
+	local key = MAP_KEY .. tostring(service.localIdentifier)
+	local ok, raw = LrTasks.pcall(function() return catalog:getPropertyForPlugin(_PLUGIN, key) end)
+	if not ok or type(raw) ~= 'string' or raw == '' then return {} end
+	local okD, decoded = pcall(CPJson.decode, raw)
+	if not okD or type(decoded) ~= 'table' then
+		CPUtil.log('Immich: ignoring unreadable album links in the catalog:', tostring(decoded))
+		return {}
+	end
+	local map = {}
+	for k, v in pairs(decoded) do
+		if type(v) == 'string' and v ~= '' then map[tostring(k)] = v end
+	end
+	return map
+end
+
+-- Store the links in the catalog (a write-access gate is needed for that).
+-- Returns true when they were written, false (and why) when not.
+function Immich.saveAlbumMap(service, map)
+	local catalog = LrApplication.activeCatalog()
+	local key = MAP_KEY .. tostring(service.localIdentifier)
+	local encoded = CPJson.encode(map)
+	if next(map) == nil then encoded = '' end
+	local ok, err = LrTasks.pcall(function()
+		catalog:withPrivateWriteAccessDo(function()
+			catalog:setPropertyForPlugin(_PLUGIN, key, encoded ~= '' and encoded or nil)
+		end, { timeout = 15 })
+	end)
+	if not ok then
+		CPUtil.log('Immich: could not store album links in the catalog:', tostring(err))
+		return false, tostring(err)
+	end
+	return true
+end
+
+-- Every album the API key can see, as Immich returns them. Raises on error.
+function Immich.listAlbums(cfg)
+	local albums = call(cfg, 'GET', '/albums') or {}
+	local list = {}
+	for _, a in ipairs(albums) do
+		if type(a.id) == 'string' and type(a.albumName) == 'string' then list[#list + 1] = a end
+	end
+	return list
+end
+
+-- The name of a collection's album.
+function Immich.albumName(entry)
+	return table.concat(entry.names, ALBUM_SEPARATOR)
+end
+
+-- Desired albums: { [collectionId] = { name, paths } } with paths the
+-- sorted list of Immich paths. Second value: the paths whose photo is
+-- waiting to be (re-)published, as a set; Immich may not have those yet
+-- and that is no reason to keep retrying.
 local function desiredAlbums(service, settings, cfg)
-	local copies = folderCopies(service)
-	local albums = {}
+	local copies, edited = folderCopies(service)
+	local albums, optional = {}, {}
 	for _, entry in ipairs(CatalogSync.albumEntries(settings)) do
 		local seen, paths = {}, {}
 		for _, photo in ipairs(entry.photos) do
-			local rid = copies[photo.localIdentifier]
+			local rid = CPUtil.localPathFor(copies[photo.localIdentifier], cfg.rootDir)
 			if rid and rid:sub(1, #cfg.rootDir + 1) == cfg.rootDir .. '/' then
 				local p = cfg.immichRoot .. rid:sub(#cfg.rootDir + 1)
 				if not seen[p] then
 					seen[p] = true
 					paths[#paths + 1] = p
 				end
+				if edited[photo.localIdentifier] then optional[p] = true end
 			end
 		end
-		if #paths > 0 then
+		if #paths > 0 and entry.id then
 			table.sort(paths)
-			albums[table.concat(entry.names, ALBUM_SEPARATOR)] = paths
+			albums[tostring(entry.id)] = { name = Immich.albumName(entry), paths = paths }
 		end
 	end
-	return albums
+	return albums, optional
 end
 
-local function signatureOf(albums)
-	local names = {}
-	for name in pairs(albums) do names[#names + 1] = name end
-	table.sort(names)
+-- One album's signature; a path waiting for publishing is marked so the
+-- album is looked at again once the photo is out.
+local function albumSignature(album, optional)
+	local parts = { album.name }
+	for _, p in ipairs(album.paths) do parts[#parts + 1] = optional[p] and (p .. '?') or p end
+	return table.concat(parts, '\n')
+end
+
+local function sortedKeys(t)
+	local keys = {}
+	for k in pairs(t) do keys[#keys + 1] = k end
+	table.sort(keys)
+	return keys
+end
+
+local function signatureOf(albums, optional)
 	local parts = {}
-	for _, name in ipairs(names) do
-		parts[#parts + 1] = name .. '\n' .. table.concat(albums[name], '\n')
+	for _, id in ipairs(sortedKeys(albums)) do
+		parts[#parts + 1] = id .. '\n' .. albumSignature(albums[id], optional)
 	end
 	return table.concat(parts, '\n\n')
+end
+
+-- Re-check unresolved photos at the next cycle (called after a remote push).
+function Immich.recheck()
+	for _, p in pairs(state.pending) do p.retryAt = 0 end
 end
 
 -- Bring the Immich albums in line with the catalog's collections. Must run in
@@ -256,8 +376,8 @@ function Immich.sync(service, settings, force)
 	local sid = tostring(service.localIdentifier)
 	local now = LrDate.currentTime()
 
-	local albums = desiredAlbums(service, settings, cfg)
-	local sig = signatureOf(albums)
+	local albums, optional = desiredAlbums(service, settings, cfg)
+	local sig = signatureOf(albums, optional)
 	local pending = state.pending[sid]
 	if pending and pending.sig ~= sig then pending = nil end
 	if force then
@@ -268,24 +388,29 @@ function Immich.sync(service, settings, force)
 	elseif pending and now < pending.retryAt then
 		return pending.summary
 	end
-	local function retryLater(summary)
+	local function retryLater(summary, after)
 		state.lastSig[sid] = nil
 		state.pending[sid] = {
 			sig = sig,
 			summary = summary,
-			retryAt = now + RETRY_SECONDS,
+			retryAt = now + (after or RETRY_SECONDS),
 			attempts = (pending and pending.attempts or 0) + 1,
 		}
 		return summary
 	end
 	local albumSigs = state.albumSigs[sid] or {}
 	state.albumSigs[sid] = albumSigs
+	local map = Immich.albumMap(service)
+	local newMap = {}
 
-	local counts = { created = 0, added = 0, removed = 0, deleted = 0, unresolved = 0 }
+	local counts = { created = 0, renamed = 0, linked = 0, added = 0, removed = 0, deleted = 0,
+		unresolved = 0, waiting = 0 }
+	local unresolvedPaths = {}
 	local ok, err = LrTasks.pcall(function()
-		local existing = call(cfg, 'GET', '/albums') or {}
-		local byName = {}
+		local existing = Immich.listAlbums(cfg)
+		local byId, byName = {}, {}
 		for _, a in ipairs(existing) do
+			byId[a.id] = a
 			local prev = byName[a.albumName]
 			-- prefer an album the plug-in created over a same-named one
 			if not prev or (a.description == MARKER and prev.description ~= MARKER) then
@@ -293,41 +418,74 @@ function Immich.sync(service, settings, force)
 			end
 		end
 
-		local index = mirrorIndex(cfg)
+		local index, noThumb = mirrorIndex(cfg)
 		local function isMirror(asset)
 			return type(asset.originalPath) == 'string'
 				and asset.originalPath:sub(1, #cfg.foldersPrefix) == cfg.foldersPrefix
 		end
 
-		for name, paths in pairs(albums) do
-			local albumSig = table.concat(paths, '\n')
-			local album = byName[name]
-			if not (album and albumSigs[name] == albumSig) then
+		local claimed = {} -- albumId -> true once a collection owns it this round
+		local desiredNames = {}
+		for _, d in pairs(albums) do desiredNames[d.name] = true end
+		for _, collId in ipairs(sortedKeys(albums)) do
+			local desired = albums[collId]
+			local name = desired.name
+			-- the linked album first, then one with the collection's name
+			local album = map[collId] and byId[map[collId]] or nil
+			if album and claimed[album.id] then album = nil end
+			if not album then
+				local candidate = byName[name]
+				if candidate and not claimed[candidate.id] then
+					album = candidate
+					counts.linked = counts.linked + 1
+					CPUtil.log(string.format('Immich: linked collection "%s" to existing album "%s"',
+						name, album.albumName))
+				end
+			end
+			if album then claimed[album.id] = true end
+
+			local albumSig = albumSignature(desired, optional)
+			if not (album and albumSigs[collId] == albumSig) then
 				local want, wantSet, missing = {}, {}, 0
-				for _, p in ipairs(paths) do
+				for _, p in ipairs(desired.paths) do
 					local id = index[p]
 					if id then
 						if not wantSet[id] then
 							wantSet[id] = true
 							want[#want + 1] = id
 						end
+					elseif optional[p] then
+						counts.waiting = counts.waiting + 1
 					else
 						missing = missing + 1
+						if #unresolvedPaths < 5 then unresolvedPaths[#unresolvedPaths + 1] = p end
 					end
 				end
 				counts.unresolved = counts.unresolved + missing
 
 				if not album then
 					if #want > 0 then
-						call(cfg, 'POST', '/albums', {
+						local created = call(cfg, 'POST', '/albums', {
 							albumName = name,
 							description = MARKER,
 							assetIds = want,
 						})
 						counts.created = counts.created + 1
 						counts.added = counts.added + #want
+						if type(created) == 'table' and type(created.id) == 'string' then
+							created.albumName = name
+							album = created
+							byId[album.id] = album
+							claimed[album.id] = true
+						end
 					end
 				else
+					if album.albumName ~= name then
+						call(cfg, 'PATCH', '/albums/' .. album.id, { albumName = name })
+						CPUtil.log(string.format('Immich: renamed album "%s" to "%s"', album.albumName, name))
+						album.albumName = name
+						counts.renamed = counts.renamed + 1
+					end
 					local have, toRemove = {}, {}
 					for _, a in ipairs(albumAssets(cfg, album.id)) do
 						have[a.id] = true
@@ -346,17 +504,19 @@ function Immich.sync(service, settings, force)
 					counts.added = counts.added + #toAdd
 					counts.removed = counts.removed + #toRemove
 				end
-				if missing == 0 and (album or #want > 0) then
-					albumSigs[name] = albumSig
+				if missing == 0 and album then
+					albumSigs[collId] = albumSig
 				else
-					albumSigs[name] = nil
+					albumSigs[collId] = nil
 				end
 			end
+			if album then newMap[collId] = album.id end
 		end
 
-		-- albums the plug-in created whose collection is gone
+		-- albums the plug-in created that no collection owns any more (a spare
+		-- one still carrying a collection's name is left alone, never deleted)
 		for _, a in ipairs(existing) do
-			if a.description == MARKER and not albums[a.albumName] then
+			if a.description == MARKER and not claimed[a.id] and not desiredNames[a.albumName] then
 				local toRemove, others = {}, 0
 				for _, asset in ipairs(albumAssets(cfg, a.id)) do
 					if isMirror(asset) then
@@ -374,9 +534,10 @@ function Immich.sync(service, settings, force)
 					end)
 					counts.removed = counts.removed + #toRemove
 				end
-				albumSigs[a.albumName] = nil
 			end
 		end
+
+		healThumbnails(cfg, noThumb, now)
 	end)
 
 	if not ok then
@@ -389,25 +550,41 @@ function Immich.sync(service, settings, force)
 	end
 	state.lastError = nil
 
+	-- remember the links; a link to an album that is gone is dropped with it
+	if CPJson.encode(newMap) ~= CPJson.encode(map) then
+		Immich.saveAlbumMap(service, newMap)
+	end
+
 	local changes = string.format('%d album(s) created, +%d/-%d photos, %d album(s) deleted',
 		counts.created, counts.added, counts.removed, counts.deleted)
-	if counts.created + counts.added + counts.removed + counts.deleted > 0 then
+	if counts.renamed > 0 then changes = changes .. string.format(', %d renamed', counts.renamed) end
+	if counts.linked > 0 then changes = changes .. string.format(', %d linked', counts.linked) end
+	if counts.created + counts.added + counts.removed + counts.deleted + counts.renamed + counts.linked > 0 then
 		CPUtil.log('Immich [' .. service:getName() .. ']:', changes)
 	end
 
+	local waiting = counts.waiting > 0
+		and string.format(' (%d photo(s) not published yet)', counts.waiting) or ''
 	if counts.unresolved > 0 then
-		-- published but not imported by Immich yet (or trashed/locked there)
-		if (pending and pending.attempts or 0) < MAX_RETRIES then
+		-- published but not imported by Immich yet (or trashed/locked there):
+		-- quick retries first, then a slow cadence until they turn up
+		local attempts = pending and pending.attempts or 0
+		local summary = string.format('Immich: %d photo(s) not imported by Immich yet, retrying%s',
+			counts.unresolved, waiting)
+		if attempts < MAX_RETRIES then
 			LrTasks.pcall(function() requestScan(cfg, sid) end)
-			return retryLater(string.format(
-				'Immich: %d photo(s) not imported by Immich yet, retrying', counts.unresolved))
+			return retryLater(summary)
 		end
-		CPUtil.log(string.format('Immich: %d photo(s) still missing in Immich after %d checks;'
-			.. ' skipping them until the albums change', counts.unresolved, MAX_RETRIES))
+		if attempts == MAX_RETRIES then
+			CPUtil.log(string.format('Immich: %d photo(s) still missing in Immich after %d checks;'
+				.. ' checking every %d min from now on and after each push, e.g. %s',
+				counts.unresolved, MAX_RETRIES, RETRY_LONG / 60, table.concat(unresolvedPaths, ', ')))
+		end
+		return retryLater(summary, RETRY_LONG)
 	end
 	state.lastSig[sid] = sig
 	state.pending[sid] = nil
-	return 'Immich: ' .. changes
+	return 'Immich: ' .. changes .. waiting
 end
 
 -- Check URL and API key; returns (ok, message). Must run in an async task.

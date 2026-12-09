@@ -35,32 +35,15 @@ BurstGroup = BurstGroup or {}
 
 local RELEASE_MODE_CONTINUOUS = 2 -- Sony:ReleaseMode numeric value
 
-local EXIFTOOL_CANDIDATES = {
-	'/opt/homebrew/bin/exiftool',
-	'/usr/local/bin/exiftool',
-	'/usr/bin/exiftool',
-	'C:\\Windows\\exiftool.exe',
-}
-
-local function defaultExiftoolPath()
-	for _, p in ipairs(EXIFTOOL_CANDIDATES) do
-		if LrFileUtils.exists(p) then return p end
-	end
-	return EXIFTOOL_CANDIDATES[1]
-end
-
 -- Settings live in plug-in preferences (this is a menu command, not a
 -- publish service, so there is no export-settings table to store them in).
 function BurstGroup.settings()
 	local prefs = LrPrefs.prefsForPlugin()
 	local s = {
-		exiftoolPath = prefs.cp_exiftoolPath,
+		exiftoolPath = CPUtil.exiftoolPath(), -- the saved path, or a default
 		gap = tonumber(prefs.cp_burstGap),
 		source = prefs.cp_burstSource,
 	}
-	if type(s.exiftoolPath) ~= 'string' or s.exiftoolPath == '' then
-		s.exiftoolPath = defaultExiftoolPath()
-	end
 	if not s.gap or s.gap <= 0 then s.gap = 1.0 end
 	if s.source ~= 'previousImport' and s.source ~= 'selection' then
 		s.source = 'previousImport'
@@ -181,8 +164,15 @@ local function readBurstInfo(exiftoolPath, paths, scope)
 	-- block (maker notes included), which keeps NAS reads small.
 	local args = {
 		'-f', '-n', '-m', '-q', '-q', '-fast',
+		-- QuickTime dates are stored in UTC (Sony clips included) and come
+		-- out as stored; the caller moves them into the zone the stills
+		-- were shot in (BurstGroup.utcToWall), not the Mac's zone, which
+		-- is a different one when a card is imported after travelling
+		'-api', 'QuickTimeUTC=0',
 		-- real tab characters: ExifTool does not unescape '\t' in -p formats
-		'-p', '$directory/$filename\t$Sony:ReleaseMode\t$Sony:SequenceImageNumber\t$SubSecTimeOriginal\t$DateTimeOriginal\t$Flash',
+		-- CreateDate is the capture time of videos, which have no DateTimeOriginal;
+		-- OffsetTimeOriginal is the stills' zone
+		'-p', '$directory/$filename\t$Sony:ReleaseMode\t$Sony:SequenceImageNumber\t$SubSecTimeOriginal\t$DateTimeOriginal\t$Flash\t$CreateDate\t$OffsetTimeOriginal',
 	}
 	for _, p in ipairs(paths) do args[#args + 1] = p end
 	writeFile(argsPath, table.concat(args, '\n') .. '\n')
@@ -224,6 +214,8 @@ local function readBurstInfo(exiftoolPath, paths, scope)
 				subsec = subsec,
 				dto = cols[5] ~= '-' and cols[5] or nil,
 				flash = num(cols[6]), -- EXIF Flash; bit 0 = fired
+				cdate = cols[7] and cols[7] ~= '-' and cols[7] or nil, -- UTC, as stored
+				off = cols[8] and cols[8]:match('^[%+%-]%d%d:%d%d$') or nil,
 			}
 		end
 	end
@@ -231,6 +223,100 @@ local function readBurstInfo(exiftoolPath, paths, scope)
 end
 
 BurstGroup._readBurstInfo = readBurstInfo -- exposed for offline tests
+
+-- '+09:00' -> 32400, or nil
+local function offsetSeconds(str)
+	local sign, h, m = tostring(str or ''):match('^([%+%-])(%d%d):(%d%d)$')
+	if not sign then return nil end
+	local n = tonumber(h) * 3600 + tonumber(m) * 60
+	return sign == '-' and -n or n
+end
+BurstGroup.offsetSeconds = offsetSeconds
+
+-- 32400 -> '+09:00'
+local function offsetString(seconds)
+	local n = math.abs(seconds)
+	return string.format('%s%02d:%02d', seconds < 0 and '-' or '+', math.floor(n / 3600), math.floor(n % 3600 / 60))
+end
+BurstGroup.offsetString = offsetString
+
+-- The zone the files of an import were shot in: the offset most of the
+-- stills carry (OffsetTimeOriginal), as seconds and as '+09:00'. nil when
+-- no still has one (older cameras); the caller falls back to the Mac's.
+function BurstGroup.cardOffset(info)
+	local counts, best, bestN = {}, nil, 0
+	for _, d in pairs(info) do
+		if d.off then
+			counts[d.off] = (counts[d.off] or 0) + 1
+			if counts[d.off] > bestN then best, bestN = d.off, counts[d.off] end
+		end
+	end
+	if not best then return nil end
+	return offsetSeconds(best), best
+end
+
+-- A QuickTime date as stored ('YYYY:MM:DD HH:MM:SS', UTC) moved into the
+-- zone `offset` seconds east of UTC, in the same format. nil when unparsable.
+function BurstGroup.utcToWall(utc, offset)
+	local y, mo, d, h, mi, sec = tostring(utc or ''):match('^(%d+):(%d+):(%d+) (%d+):(%d+):(%d+)')
+	if not y then return nil end
+	local t = LrDate.timeFromComponents(tonumber(y), tonumber(mo), tonumber(d),
+		tonumber(h), tonumber(mi), tonumber(sec), 0)
+	local wy, wmo, wd, wh, wmi, ws = LrDate.timestampToComponents(t, offset or 0)
+	return string.format('%04d:%02d:%02d %02d:%02d:%02d', wy, wmo, wd, wh, wmi, ws)
+end
+
+-- Rewrite the QuickTime dates of video files to wall-clock time in the
+-- zone they were shot in. Cameras store them in UTC (the QuickTime spec
+-- says so), but Lightroom files a video under the stored value as it is,
+-- nine hours off in Tokyo, so clips end up away from the stills shot
+-- around them; it cannot edit a video's capture time afterwards either.
+-- The zone itself goes into CreationDate (the Apple tag with an offset),
+-- which Immich prefers over the bare dates: without it Immich reads the
+-- wall-clock value as UTC and shows the clip in the server's zone. items:
+-- { { path = ..., time = 'YYYY:MM:DD HH:MM:SS' (wall clock), offset =
+-- '+09:00' or nil } }. Returns the number of files written.
+local function localizeVideoDates(exiftoolPath, items, scope)
+	if #items == 0 then return 0 end
+	local tmp = LrPathUtils.getStandardFilePath('temp')
+	local stamp = tostring(math.floor(LrDate.currentTime())) .. '-' .. tostring(math.random(1000000))
+	local argsPath = LrPathUtils.child(tmp, 'cp-vdate-' .. stamp .. '.args')
+	local errPath = LrPathUtils.child(tmp, 'cp-vdate-' .. stamp .. '.err')
+	local args = {}
+	for i, it in ipairs(items) do
+		if i > 1 then args[#args + 1] = '-execute' end
+		for _, tag in ipairs { 'QuickTime:CreateDate', 'QuickTime:ModifyDate', 'TrackCreateDate', 'TrackModifyDate', 'MediaCreateDate', 'MediaModifyDate' } do
+			args[#args + 1] = '-' .. tag .. '=' .. it.time
+		end
+		if it.offset then args[#args + 1] = '-Keys:CreationDate=' .. it.time .. it.offset end
+		args[#args + 1] = it.path
+	end
+	-- -P keeps the file's modification time; QuickTimeUTC=0 writes the
+	-- value as given, with no conversion
+	for _, a in ipairs { '-common_args', '-m', '-q', '-q', '-P', '-overwrite_original', '-api', 'QuickTimeUTC=0' } do
+		args[#args + 1] = a
+	end
+	writeFile(argsPath, table.concat(args, '\n') .. '\n')
+	local cmd = shellQuote(exiftoolPath) .. ' -@ ' .. shellQuote(argsPath) .. ' 2> ' .. shellQuote(errPath)
+	if WIN_ENV then cmd = '"' .. cmd .. '"' end
+	if scope then scope:setCaption(string.format('Writing local capture times into %d video(s)…', #items)) end
+	local rc = LrTasks.execute(cmd)
+	local errText = LrFileUtils.exists(errPath) and LrFileUtils.readFile(errPath) or ''
+	LrTasks.pcall(function()
+		LrFileUtils.delete(argsPath)
+		LrFileUtils.delete(errPath)
+	end)
+	if errText ~= '' then CPUtil.log('exiftool stderr (video dates):', (errText:gsub('%s+$', ''))) end
+	-- ExifTool exits non-zero when any of the commands failed; a file it
+	-- could not write keeps its UTC dates
+	if rc ~= 0 then
+		CPUtil.log(string.format('import: ExifTool exit %s while writing local capture times into %d video(s)', tostring(rc), #items))
+		return 0
+	end
+	return #items
+end
+
+BurstGroup._localizeVideoDates = localizeVideoDates -- exposed for offline tests
 
 -- 'YYYY:MM:DD HH:MM:SS' -> seconds (Lightroom epoch), or nil
 local function parseExifDate(s)
@@ -277,27 +363,13 @@ function BurstGroup.group(records, gapSeconds)
 	return groups
 end
 
--- Run an AppleScript (macOS). Returns exit code, combined output.
-local function osascript(lines)
-	local tmp = LrPathUtils.getStandardFilePath('temp')
-	local outPath = LrPathUtils.child(tmp, 'cp-osa-' .. tostring(math.random(1000000)) .. '.out')
-	local cmd = '/usr/bin/osascript'
-	for _, l in ipairs(lines) do cmd = cmd .. ' -e ' .. shellQuote(l) end
-	cmd = cmd .. ' > ' .. shellQuote(outPath) .. ' 2>&1'
-	local rc = LrTasks.execute(cmd)
-	local out = LrFileUtils.exists(outPath) and LrFileUtils.readFile(outPath) or ''
-	LrTasks.pcall(function() LrFileUtils.delete(outPath) end)
-	return rc, (out:gsub('%s+$', ''))
-end
-
-local LR_PROCESS = 'Adobe Lightroom Classic'
 local STACKING_MENU = 'menu 1 of menu item "Stacking" of menu 1 of menu bar item "Photo" of menu bar 1'
 
 -- Invoke Photo > Stacking > <item> in Lightroom via System Events.
 local function clickStackingMenu(item, shortcutKey)
-	local rc, out = osascript {
-		'tell application "' .. LR_PROCESS .. '" to activate',
-		'tell application "System Events" to tell process "' .. LR_PROCESS .. '"',
+	local rc, out = CPUtil.osascript {
+		'tell application "' .. CPUtil.LR_PROCESS .. '" to activate',
+		'tell application "System Events" to tell process "' .. CPUtil.LR_PROCESS .. '"',
 		'click menu item "' .. item .. '" of ' .. STACKING_MENU,
 		'end tell',
 	}
@@ -305,8 +377,8 @@ local function clickStackingMenu(item, shortcutKey)
 	CPUtil.log('stacking menu click failed (', item, '):', out)
 	if shortcutKey then
 		-- menu titles are localized; the shortcut is not
-		local rc2, out2 = osascript {
-			'tell application "' .. LR_PROCESS .. '" to activate',
+		local rc2, out2 = CPUtil.osascript {
+			'tell application "' .. CPUtil.LR_PROCESS .. '" to activate',
 			'tell application "System Events" to keystroke "' .. shortcutKey .. '" using command down',
 		}
 		if rc2 == 0 then return true end
@@ -320,16 +392,6 @@ BurstGroup._clickStackingMenu = clickStackingMenu
 local function stackMembersOf(photo)
 	local ok, n = LrTasks.pcall(function() return photo:getRawMetadata('countStackInFolderMembers') end)
 	return ok and tonumber(n) or 0
-end
-
-local function setActiveSourcesAndWait(catalog, sources, matchFn)
-	catalog:setActiveSources(sources)
-	for _ = 1, 20 do
-		local ok, srcs = LrTasks.pcall(function() return catalog:getActiveSources() end)
-		if ok and type(srcs) == 'table' and matchFn(srcs) then return true end
-		LrTasks.sleep(0.1)
-	end
-	return false
 end
 
 -- Stack each burst with Lightroom's Group into Stack. Stacks live in
@@ -360,7 +422,7 @@ local function applyStacks(catalog, bursts, scope)
 		if not folder then
 			problems[#problems + 1] = 'folder not in catalog: ' .. dir
 		else
-			local ok = setActiveSourcesAndWait(catalog, { folder }, function(srcs)
+			local ok = CPUtil.setActiveSourcesAndWait(catalog, { folder }, function(srcs)
 				local okP, p = LrTasks.pcall(function() return srcs[1]:getPath() end)
 				return okP and p == dir
 			end)
@@ -409,20 +471,22 @@ local function applyStacks(catalog, bursts, scope)
 	return made, frames, problems
 end
 
--- Switch the grid to the requested source and return its photos.
+-- Switch the grid to the requested source and return its photos. Photos
+-- added by Import from Card never reach Lightroom's own Previous Import, so
+-- when that is empty the plug-in's Previous Import collection is used.
 local function targetPhotos(catalog, source)
-	if source == 'previousImport' then
-		catalog:setActiveSources(catalog.kPreviousImport)
-		-- source switching is asynchronous; wait until the grid follows
-		for _ = 1, 20 do
-			local ok, srcs = LrTasks.pcall(function() return catalog:getActiveSources() end)
-			if ok and type(srcs) == 'table' and srcs[1] == catalog.kPreviousImport then break end
-			LrTasks.sleep(0.1)
-		end
+	if source ~= 'previousImport' then return catalog:getTargetPhotos() or {} end
+	local function photosIn(sources, matchFn)
+		CPUtil.setActiveSourcesAndWait(catalog, sources, matchFn)
 		LrSelection.selectNone()
 		LrTasks.sleep(0.1)
+		return catalog:getTargetPhotos() or {}
 	end
-	return catalog:getTargetPhotos() or {}
+	local photos = photosIn(catalog.kPreviousImport, function(srcs) return srcs[1] == catalog.kPreviousImport end)
+	if #photos > 0 then return photos end
+	local coll = CPUtil.findPluginCollection(catalog, CPUtil.PREVIOUS_IMPORT)
+	if not coll then return photos end
+	return photosIn({ coll }, function(srcs) return CPUtil.isActiveCollection(srcs, coll) end)
 end
 
 -- Main entry. Must run inside an async task with a function context.
